@@ -67,8 +67,47 @@ def led_counts(dev):
             for i in range(r[0])]
 
 
-def write_leds(dev, frame):
+V1_REPORT = 1025  # firmware 1.x Commander CORE: 1024-byte output report + report id
+
+
+def send_v1(dev, command, data=b""):
+    """Send a command in one 1025-byte HID report.
+
+    Firmware 1.x on the Commander CORE (0x0c1c) uses big reports and has no
+    "write more" (0x07) continuation command, so anything past the first
+    97-byte packet - the LED frame after the pump's 87 bytes - is dropped.
+    Mirrors OpenRGB's packet_size switch for version[0] == 1.
+    """
+    buf = bytearray(V1_REPORT)
+    buf[1] = 0x08
+    buf[2:2 + len(command)] = command
+    buf[2 + len(command):2 + len(command) + len(data)] = data
+    dev.device.clear_enqueued_reports()
+    dev.device.write(buf)
+    res = dev.device.read(96)
+    while res[0] != 0x00:
+        res = dev.device.read(96)
+    assert res[1] == command[0], 'response does not match command'
+    return bytes(res)
+
+
+def is_v1(dev):
+    try:
+        if dev.device.hidinfo.get('product_id') != 0x0c1c:
+            return False
+        return dev._send_command(cc._CMD_GET_FIRMWARE)[3] == 1
+    except (AttributeError, OSError):
+        return False
+
+
+def write_leds(dev, frame, v1=False):
     payload = (len(frame) + 2).to_bytes(2, "little") + b"\0\0\x12\0" + frame
+    if v1:
+        assert len(payload) <= V1_REPORT - 4
+        send_v1(dev, (0x0d, 0x00), (0x22,))
+        send_v1(dev, (0x06, 0x00), payload)
+        send_v1(dev, (0x05, 0x01, 0x00))
+        return
     dev._send_command(cc._CMD_OPEN_ENDPOINT, (0x22,))
     dev._send_command(cc._CMD_WRITE, payload[:93])
     for i in range(93, len(payload), 93):
@@ -241,13 +280,50 @@ def pixel(cfg, t, i, n):
     return color  # static
 
 
-def render(zones, counts, t):
+FAN_SLOTS = 6          # RGB ports 1..6, QL 34-LED slots on firmware 1.x
+FAN_SLOT_LEDS = 34
+
+
+def render(zones, counts, t, ql=False):
     frame = bytearray()
+    if ql:
+        # Firmware 1.x: pump at its actual LED count, six 34-LED fan slots (dark-padded).
+        cfg, n = zones["aio"], counts[0]
+        for i in range(n):
+            frame += bytes(round(c * cfg["brightness"] * 255) for c in pixel(cfg, t, i, n))
+        cfg = zones["fans"]
+        for slot in range(FAN_SLOTS):
+            n = counts[slot + 1] if slot + 1 < len(counts) else 0
+            for i in range(n):
+                frame += bytes(round(c * cfg["brightness"] * 255) for c in pixel(cfg, t, i, n))
+            frame += bytes(3 * (FAN_SLOT_LEDS - n))
+        return bytes(frame)
     for zone, n in enumerate(counts):
         cfg = zones["fans" if zone else "aio"]
         for i in range(n):
             frame += bytes(round(c * cfg["brightness"] * 255) for c in pixel(cfg, t, i, n))
     return bytes(frame)
+
+
+def configure_leds_v1(dev):
+    """Put every fan port into the 34-LED slot layout before writing colors.
+
+    A firmware 1.x Commander CORE woken into software mode leaves its RGB ports
+    disabled (only the pump lights up) until they are initialised and the AIO
+    fan mode is written.  Mirrors OpenRGB's CorsairCommanderCore SetFanMode
+    (command 0x1e, data type 0x0d 0x00).
+    """
+    for i in range(7):  # AIO + 6 RGB ports
+        send_v1(dev, (0x14, i, 0x01))
+    time.sleep(0.5)
+    payload = bytes([0x07, 0x01, 0x08] + [0x01, 0x06] * FAN_SLOTS)
+    write_buf = ((len(payload) + 2).to_bytes(2, "little") + b"\x00\x00"
+                 + bytes([0x0d, 0x00]) + payload)
+    send_v1(dev, (0x0d, 0x00), (0x1e, 0x00))
+    send_v1(dev, (0x06, 0x00), write_buf)
+    send_v1(dev, (0x05, 0x01, 0x01))
+    send_v1(dev, cc._CMD_WAKE)
+    time.sleep(0.3)  # let the re-woken controller settle before the first LED frame
 
 
 def mtimes():
@@ -265,8 +341,9 @@ def run():
             dev = find_device()
             with dev.connect():
                 try:
+                    v1 = is_v1(dev)
                     counts, seen, cfg, last_write, last_status, coolant = None, None, None, 0, 0, 0
-                    targets = None
+                    targets, leds_ready = None, False
                     history = deque(maxlen=120)  # 6 minutes of coolant at one sample per KEEPALIVE
                     while not stopping:
                         now = time.monotonic()
@@ -283,6 +360,7 @@ def run():
                                 if dev._send_command((0x02, 0x03))[3] != 2:
                                     dev._send_command(cc._CMD_WAKE)
                                     counts, targets, last_write = None, None, 0
+                                    leds_ready = False
                                 counts = counts or led_counts(dev)
                                 targets = targets or read_targets(dev)
                                 status, last_status = read_status(dev), now
@@ -290,12 +368,17 @@ def run():
                                                 if row["key"] == "Water temperature"), coolant)
                                 history.append(coolant)
                                 write_speeds(dev, [duty_at(t, coolant) for t in targets])
+                                if v1 and not leds_ready:
+                                    # Configure after the first reads: right after the
+                                    # re-wake the first read comes back stale.
+                                    configure_leds_v1(dev)
+                                    leds_ready = True
                                 for z in cfg.values():
                                     z["coolant"] = coolant
                             else:
                                 status = None
                             if animated or now - last_write >= KEEPALIVE:
-                                write_leds(dev, render(cfg, counts, now))
+                                write_leds(dev, render(cfg, counts, now, v1), v1)
                                 last_write = now
                         finally:
                             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -326,13 +409,23 @@ def self_check():
             "brightness": 1, "speed": 5, "coolant": 35}
     zones = {"aio": zone, "fans": dict(zone, color=(0, 0, 1))}
     frame = render(zones, [29, 8, 8, 8, 8, 8, 0], 0)
-    # LEDs are packed back to back at the counts the controller reports (no per-port padding).
+    # Firmware 2.x: LEDs are packed back to back at the reported counts.
     assert len(frame) == 3 * (29 + 5 * 8)
     assert frame[:3] == bytes((255, 128, 0)) and frame[87:90] == bytes((0, 0, 255))  # per-zone colour
     assert frame[-3:] == bytes((0, 0, 255))  # last fan lit too
+    # Firmware 1.x: pump at its own count, six 34-LED fan slots (dark-padded).
+    ql = render(zones, [29, 8, 8, 0, 0, 0, 0], 0, ql=True)
+    assert len(ql) == 3 * (29 + FAN_SLOTS * FAN_SLOT_LEDS)
+    assert ql[:3] == bytes((255, 128, 0)) and ql[87:90] == bytes((0, 0, 255))
+    assert ql[87 + 8 * 3:87 + FAN_SLOT_LEDS * 3] == bytes(3 * (FAN_SLOT_LEDS - 8))  # slot padding
+    assert ql[87 + FAN_SLOT_LEDS * 3:87 + FAN_SLOT_LEDS * 3 + 3] == bytes((0, 0, 255))
+    assert ql[-3 * FAN_SLOT_LEDS:] == bytes(3 * FAN_SLOT_LEDS)  # empty port stays dark
     for effect in EFFECTS:
         render({z: dict(zone, effect=effect) for z in ZONES}, [29, 8], 12.3)
+        render({z: dict(zone, effect=effect) for z in ZONES}, [29, 8, 8], 12.3, ql=True)
     assert render({z: dict(zone, brightness=0) for z in ZONES}, [3], 0) == bytes(9)
+    assert render({z: dict(zone, brightness=0) for z in ZONES}, [3], 0, ql=True) == bytes(
+        3 * (3 + FAN_SLOTS * FAN_SLOT_LEDS))
     cold, hot = (pixel(dict(zone, effect="temperature", coolant=c), 0, 0, 1) for c in (25, 50))
     assert cold[2] > cold[0] and hot[0] > hot[2]
     # Balanced as read back from a real controller: pump fixed 85 %, fans on a curve.
